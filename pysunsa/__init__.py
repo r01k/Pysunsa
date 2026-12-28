@@ -3,6 +3,10 @@
 import aiohttp
 import json
 import logging
+import re
+from urllib.parse import quote
+
+from yarl import URL
 
 from .exceptions import PysunsaError
 
@@ -56,7 +60,10 @@ class Pysunsa:
     async def _send_command(self, request, api_method, **data) -> dict:
         data = await self._rh.query(request=request, method=api_method, data=data)
         if RESPONSE_STATUS in data and data[RESPONSE_STATUS] == RESPONSE_ERRORSTATUS:
-            raise PysunsaError(RESPONSE_ERRORSTATUS, data[RESPONSE_STATUSTEXT])
+            raise PysunsaError(
+                RESPONSE_ERRORSTATUS,
+                self._rh.redact(data[RESPONSE_STATUSTEXT])
+            )
         return data
 
     async def get_device_info(self, device_id) -> dict:
@@ -68,11 +75,46 @@ class Pysunsa:
 class _RequestsHandler:
     """Internal class to handle Sunsa API requests"""
 
+    REDACTED = "**REDACTED**"
+
     def __init__(self, session: aiohttp.ClientSession, userid, apikey):
         self.headers = {"Accept": "application/json"}
         self.params = {"publicApiKey": apikey}
         self.session = session
         self.userid = userid
+        self._secrets = self._compile_secrets()
+
+    def _compile_secrets(self) -> re.Pattern:
+        """Return a pattern that matches the API key and the user id in any text."""
+        patterns = [re.escape(form) for form in self._apikey_forms()]
+        # The API key as part of a URL, whichever way it is encoded there
+        for equals in ("=", "%3D"):
+            patterns.append(rf"(?<=publicApiKey{equals})[^&\s\"'<>]+")
+        # The user id is a number, so it must not match inside a longer one. Digits of
+        # an escape sequence in front of it do not count as part of a number.
+        start = r"(?:(?<!\d)|(?<=%[0-9A-F]{2})|(?<=\\u[0-9A-F]{4}))"
+        patterns.append(rf"{start}{re.escape(str(self.userid))}(?!\d)")
+        return re.compile("|".join(patterns), re.IGNORECASE)
+
+    def _apikey_forms(self) -> list[str]:
+        """Return the API key as plain text, in JSON and in a URL, longest first."""
+        apikey = str(self.params["publicApiKey"]).strip()
+        if not apikey:
+            return []
+        forms = {
+            apikey,
+            json.dumps(apikey)[1:-1],
+            quote(apikey, safe=""),
+            URL.build(query={"key": apikey}).raw_query_string.removeprefix("key="),
+        }
+        return sorted(forms, key=len, reverse=True)
+
+    def redact(self, text) -> str:
+        """
+        Return the text without the API key and the user id. Everything that is logged
+        or raised and that comes from a request or a response has to pass through here.
+        """
+        return self._secrets.sub(self.REDACTED, str(text))
 
     async def query(self, request: str, method: str, params=None, data=None) -> dict:
         """
@@ -98,19 +140,35 @@ class _RequestsHandler:
 
         _LOGGER.debug("Sending %s request against \"%s\" endpoint",
                       request.upper(), method)
-        _LOGGER.debug("Parameters: %s", kwargs)
-        async with session_method(**kwargs) as response:
-            if response.status != 200:
-                _LOGGER.warning(
-                    "Error response from Sunsa API: %s",
-                    response.status
-                )
-                raise PysunsaError(response.status, await response.text())
+        if request == POST:
+            _LOGGER.debug("Data: %s", self.redact(json.dumps(data)))
+        try:
+            async with session_method(**kwargs) as response:
+                return await self._read(response)
+        except (aiohttp.ClientError, ValueError) as error:
+            # ValueError is a response that is not JSON. The text of these errors can
+            # include the URL, and with it the API key.
+            failure = PysunsaError(
+                getattr(error, "status", None),
+                self.redact(f"{type(error).__name__}: {error}")
+            )
+        # Raised out here so that it does not refer to the original error, which would
+        # show up in a logged traceback.
+        raise failure
 
-            try:
-                data = await response.json()
-            except aiohttp.client_exceptions.ContentTypeError:
-                data = await response.json(content_type="text/html")
+    async def _read(self, response: aiohttp.ClientResponse) -> dict:
+        """Return the data of a response, or raise PysunsaError if it is an error."""
+        if response.status != 200:
+            _LOGGER.warning(
+                "Error response from Sunsa API: %s",
+                response.status
+            )
+            text = await response.text(errors="replace")
+            raise PysunsaError(response.status, self.redact(text))
 
-            _LOGGER.debug(json.dumps(data))
-            return data
+        # The API also sends JSON as text/html, so accept any content type
+        data = await response.json(content_type=None)
+        if not isinstance(data, dict):
+            raise PysunsaError(None, "The response is not a JSON object")
+        _LOGGER.debug("Response: %s", self.redact(json.dumps(data)))
+        return data
