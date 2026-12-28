@@ -41,6 +41,8 @@ class Pysunsa:
 
     async def get_devices(self) -> dict:
         result = await self._send_command(GET, "devices")
+        if not isinstance(result, dict) or "devices" not in result:
+            raise PysunsaError(None, "The response has no list of devices")
         return result["devices"]
 
     async def update_device(self, device_id, position: int) -> None:
@@ -57,12 +59,16 @@ class Pysunsa:
             position=position
         )
 
-    async def _send_command(self, request, api_method, **data) -> dict:
+    async def _send_command(self, request, api_method, **data):
+        """
+        Send a request and return the JSON of the response. The API is not documented,
+        so any JSON is accepted here, and only the caller knows what it needs.
+        """
         data = await self._rh.query(request=request, method=api_method, data=data)
-        if RESPONSE_STATUS in data and data[RESPONSE_STATUS] == RESPONSE_ERRORSTATUS:
+        if isinstance(data, dict) and data.get(RESPONSE_STATUS) == RESPONSE_ERRORSTATUS:
             raise PysunsaError(
                 RESPONSE_ERRORSTATUS,
-                self._rh.redact(data[RESPONSE_STATUSTEXT])
+                self._rh.redact(data.get(RESPONSE_STATUSTEXT))
             )
         return data
 
@@ -116,7 +122,7 @@ class _RequestsHandler:
         """
         return self._secrets.sub(self.REDACTED, str(text))
 
-    async def query(self, request: str, method: str, params=None, data=None) -> dict:
+    async def query(self, request: str, method: str, params=None, data=None):
         """
         :param str request: The HTTP request type: 'get', 'put'.
         :param str method: Sunsa API method name.
@@ -156,8 +162,8 @@ class _RequestsHandler:
         # show up in a logged traceback.
         raise failure
 
-    async def _read(self, response: aiohttp.ClientResponse) -> dict:
-        """Return the data of a response, or raise PysunsaError if it is an error."""
+    async def _read(self, response: aiohttp.ClientResponse):
+        """Return the JSON of a response, or raise PysunsaError if it is an error."""
         if response.status != 200:
             _LOGGER.warning(
                 "Error response from Sunsa API: %s",
@@ -168,7 +174,5 @@ class _RequestsHandler:
 
         # The API also sends JSON as text/html, so accept any content type
         data = await response.json(content_type=None)
-        if not isinstance(data, dict):
-            raise PysunsaError(None, "The response is not a JSON object")
         _LOGGER.debug("Response: %s", self.redact(json.dumps(data)))
         return data

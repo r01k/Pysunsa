@@ -148,15 +148,26 @@ class NoSecretsTest(unittest.IsolatedAsyncioTestCase):
                     self.assertIsNone(error.__context__)
                     self._assert_clean(output)
 
-    async def test_response_is_not_an_object(self):
+    async def test_response_has_no_devices(self):
         for content_type in ("text/html", "text/plain", "application/json"):
-            for body in (b"", b"5", b"[]"):
+            for body in (b"", b"5", b"[]", b"{}"):
                 with self.subTest(content_type=content_type, body=body):
                     self.answer = lambda request: web.Response(
                         body=body, content_type=content_type
                     )
                     output, error = await self._run(self.sunsa.get_devices())
                     self.assertIsInstance(error, PysunsaError)
+                    self._assert_clean(output)
+
+    async def test_any_json_answer_to_a_move_is_accepted(self):
+        for content_type in ("text/html", "text/plain", "application/json"):
+            for body in (b"", b"null", b"5", b'"Success"', b"[]", b"{}"):
+                with self.subTest(content_type=content_type, body=body):
+                    self.answer = lambda request: web.Response(
+                        body=body, content_type=content_type
+                    )
+                    output, error = await self._run(self.sunsa.update_device(5, 30))
+                    self.assertIsNone(error)
                     self._assert_clean(output)
 
     async def test_unreadable_error_keeps_its_status(self):
