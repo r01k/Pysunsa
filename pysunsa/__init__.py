@@ -45,19 +45,23 @@ class Pysunsa:
             raise PysunsaError(None, "The response has no list of devices")
         return result["devices"]
 
-    async def update_device(self, device_id, position: int) -> None:
+    async def update_device(self, device_id, position: int) -> int | None:
         """
-        Set the blinds position.
+        Set the blinds position. Return the position that the API accepted, which it can
+        round, or None if the response does not include it.
         :param int device_id:
         :param int position: The position of the blinds, can be increments of 10 \
         from -100 to 100, where 0 is open, -100 is closed in one direction and 100 is \
         closed in the other direction.
         """
-        await self._send_command(
+        result = await self._send_command(
             request=POST,
             api_method=f"devices/{device_id}",
             position=position
         )
+        device = result.get("device") if isinstance(result, dict) else None
+        accepted = device.get(POSITION) if isinstance(device, dict) else None
+        return accepted if isinstance(accepted, int) else None
 
     async def _send_command(self, request, api_method, **data):
         """
